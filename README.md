@@ -90,6 +90,15 @@ small Worker that calls the API server-side. The API key lives only in the Worke
 - Tests: `node --test worker/test/worker.test.mjs` (10 tests: CORS, validation, key never leaked, cache hit,
   WAF, 429, stale-on-error, malformed JSON, missing key).
 
+### Deploy (GitHub Actions — recommended)
+`.github/workflows/deploy-worker.yml` runs the tests and deploys `worker/` on every push that touches it
+(or manually: Actions → Deploy rail Worker → Run workflow). Add these repo secrets
+(Settings → Secrets and variables → Actions):
+- `CLOUDFLARE_API_TOKEN` — Cloudflare → My Profile → API Tokens → Create Token → template "Edit Cloudflare Workers".
+- `CLOUDFLARE_ACCOUNT_ID` — Cloudflare dashboard → Workers & Pages → Account ID (right side).
+- `RAIL_API_KEY` — the rail.co.il subscription key.
+Without them the job skips the deploy with a notice instead of failing.
+
 ### Deploy (CLI)
 ```
 cd worker
