@@ -74,3 +74,39 @@ All paths are relative, so the repo sub-path works as is.
 Each section grows in proportion to its number of departure rows, so every row on screen has the same height.
 Tested in Chrome at 390×763 (iPhone 13 installed), 390×664 (iPhone 13 Safari tab), 430×839 and 375×548:
 no page scroll in any of them.
+
+
+## Live rail data via Cloudflare Worker (`worker/`)
+
+rail-api.rail.co.il blocks browser calls from other origins (CORS), so live delays/platforms go through a
+small Worker that calls the API server-side. The API key lives only in the Worker (secret), never in the site.
+
+- `GET /rail/search?from=4100&to=8800&date=YYYY-MM-DD&hour=HH:MM` → upstream JSON unchanged.
+- CORS only for `ALLOWED_ORIGINS` (default `https://eithan1710.github.io`); other origins get 403.
+- Edge cache: 15 s fresh (many 10-second refreshes → ~1 upstream call per pair per 15 s), and the last good
+  answer is served for up to 5 min if rail.co.il fails (`X-Cache: STALE`).
+- Upstream WAF/HTML → 502, rate limit → 429, bad JSON → 502. The site treats 502 as "blocked": it shows the
+  timetable and retries after 5 minutes.
+- Tests: `node --test worker/test/worker.test.mjs` (10 tests: CORS, validation, key never leaked, cache hit,
+  WAF, 429, stale-on-error, malformed JSON, missing key).
+
+### Deploy (CLI)
+```
+cd worker
+npx wrangler login
+npx wrangler secret put RAIL_API_KEY      # paste the rail.co.il subscription key
+npx wrangler deploy                        # prints https://rail-proxy.<you>.workers.dev
+```
+Then set `CONFIG.rail.worker` in `site/app.js` to that URL (or open the app once with `?railWorker=<url>`).
+
+## Light rail real-time — options investigated (2026-12-18)
+1. **MOT SIRI (official real-time, SIRI-SM / VM).** Needs a key issued by the Ministry of Transport and a
+   registered fixed server IP. A Cloudflare Worker has no fixed IP, so it cannot call SIRI; you would need a
+   small always-on host with a static IP (e.g. a free-tier VM) plus an approved MOT application.
+2. **Open Bus Stride SIRI tables (free, no key, CORS open).** Hasadna polls MOT SIRI and republishes it.
+   Light rail vehicle positions (`siri_vehicle_locations`, operator_ref 22) were ~2–3 min behind real time
+   when checked. They are positions, not ETAs; a delay estimate would have to be computed by matching each
+   ride (journey_ref) to the GTFS schedule. Feasible, approximate.
+3. **GTFS timetable (current).** Red Line runs every few minutes; the dashboard shows scheduled times and
+   labels them "לפי לוח זמנים".
+No public GTFS-Realtime feed for the Red Line was found. Dankal/Tevel publish no documented public API.

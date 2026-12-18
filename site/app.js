@@ -6,17 +6,13 @@
     refreshMs: 10_000,         // data refresh cycle
     windowMin: 60,             // show departures in the next N minutes
     rail: {
-      base: 'https://rail-api.rail.co.il',
-      // Public subscription key shipped in rail.co.il's own website bundle. Unofficial; it can rotate.
-      // Override without redeploying: open the app once with ?railKey=NEWKEY (saved on the device).
-      key: '5e64d66cf03f4547bcac5de2de06b566',
-      // Optional CORS relay prefix, e.g. 'https://my-relay.example/?url='. Empty = call the API directly.
-      // Override with ?railProxy=... (saved on the device). Use ?railProxy= (empty) to clear.
-      proxy: '',
-      timeoutMs: 15_000,
+      // Live data comes through our Cloudflare Worker (worker/), which holds the API key and adds CORS.
+      // The browser never sees the key. Empty = no live data (the official timetable is shown instead).
+      // Override on a device without redeploying: open the app once with ?railWorker=https://… (saved).
+      worker: '',
+      timeoutMs: 16_000,
       staleMs: 45_000,
-      // The live API is blocked by CORS for browser origins other than rail.co.il. After such a refusal the app
-      // shows the official timetable and only re-probes the live API every few minutes (or uses ?railProxy=).
+      // After the Worker reports the upstream as blocked/unreachable, wait this long before retrying.
       blockedRetryMs: 5 * 60_000,
     },
     stride: {
@@ -44,19 +40,17 @@
       want: (r) => routeEnd(r, 1).startsWith(KA) && r.pickup_type !== 1 },
   ];
 
-  // Device-level overrides (?railKey= / ?railProxy=), persisted in localStorage.
+  // Device-level override (?railWorker=URL, or ?railWorker= to clear), persisted in localStorage.
   try {
     const p = new URLSearchParams(location.search);
     const ov = JSON.parse(localStorage.getItem('dash:cfg') || '{}');
-    let changed = false;
-    if (p.has('railKey')) { ov.key = p.get('railKey'); changed = true; }
-    if (p.has('railProxy')) { ov.proxy = p.get('railProxy'); changed = true; }
-    if (changed) {
+    delete ov.key; delete ov.proxy; // settings from older versions
+    if (p.has('railWorker')) {
+      ov.worker = p.get('railWorker').trim().replace(/\/+$/, '');
       localStorage.setItem('dash:cfg', JSON.stringify(ov));
       history.replaceState(null, '', location.pathname);
     }
-    if (ov.key) CONFIG.rail.key = ov.key;
-    if (typeof ov.proxy === 'string') CONFIG.rail.proxy = ov.proxy;
+    if (typeof ov.worker === 'string' && (ov.worker === '' || /^https:\/\//.test(ov.worker))) CONFIG.rail.worker = ov.worker;
   } catch (_) { /* storage unavailable */ }
 
   // ───────────────────────── time helpers (Asia/Jerusalem) ─────────────────────────
@@ -127,33 +121,16 @@
   }
 
   // ───────────────────────── Israel Railways ─────────────────────────
-  let railMode = 'post'; // 'post' = searchTrainForMobile (current), 'get' = legacy searchTrainLuzForDateTime
-  function railUrl(path) {
-    const full = CONFIG.rail.base + path;
-    return CONFIG.rail.proxy ? CONFIG.rail.proxy + encodeURIComponent(full) : full;
-  }
-  function railHeaders(json) {
-    const h = { Accept: 'application/json', 'Ocp-Apim-Subscription-Key': CONFIG.rail.key };
-    if (json) h['Content-Type'] = 'application/json';
-    return h;
-  }
+  /** One timetable search via the Worker. Returns the rail API's JSON ({ result: { travels } }). */
   async function railSearch(from, to, date, hour) {
-    if (railMode === 'post') {
-      try {
-        return await getJSON(railUrl('/rjpa/api/v1/timetable/searchTrainForMobile'), {
-          method: 'POST', headers: railHeaders(true),
-          body: JSON.stringify({ methodName: 'searchTrainLuzForDateTime', fromStation: from, toStation: to,
-            date, hour, systemType: '1', scheduleType: 'ByDeparture', languageId: 'Hebrew' }),
-        }, CONFIG.rail.timeoutMs);
-      } catch (e) {
-        if (!(e.kind === 'http' && (e.status === 404 || e.status === 405))) throw e;
-        railMode = 'get';
-      }
+    const q = new URLSearchParams({ from: String(from), to: String(to), date, hour });
+    try {
+      return await getJSON(`${CONFIG.rail.worker}/rail/search?${q}`, { method: 'GET' }, CONFIG.rail.timeoutMs);
+    } catch (e) {
+      // The Worker answers 502 when rail.co.il itself is down or blocking: treat it like "blocked" (back off).
+      if (e.kind === 'http' && e.status === 502) throw new FetchError('blocked', 502);
+      throw e;
     }
-    const q = new URLSearchParams({ fromStation: from, toStation: to, date, hour,
-      scheduleType: '1', systemType: '2', languageId: 'Hebrew' });
-    return getJSON(railUrl('/rjpa/api/v1/timetable/searchTrainLuzForDateTime?' + q),
-      { method: 'GET', headers: railHeaders(false) }, CONFIG.rail.timeoutMs);
   }
   /** Live delay (minutes) at the boarding station, or null when the API gives none (= schedule only). */
   function delayAtOrigin(train) {
@@ -343,7 +320,7 @@
     busy = true;
     const now = Date.now();
     const jobs = [];
-    if (now >= liveNextTry) jobs.push(runLive(now));
+    if (CONFIG.rail.worker && now >= liveNextTry) jobs.push(runLive(now));
     if ((force && now - strideNextTry > -CONFIG.stride.refetchMs + 30_000) || now >= strideNextTry) jobs.push(runStride(now));
     try {
       if (jobs.length) {
@@ -509,7 +486,8 @@
     const railLive = GROUPS.some((g, i) => g.kind === 'rail' && views[i].live && !views[i].stale);
     const foot = railLive
       ? 'רכבת ישראל: זמן אמת · רכבת קלה: לפי לוח זמנים (GTFS)'
-      : 'זמן אמת של רכבת ישראל לא זמין מהדפדפן · מוצג לוח הזמנים הרשמי (GTFS)';
+      : (CONFIG.rail.worker ? 'זמן אמת של רכבת ישראל לא זמין כרגע · מוצג לוח הזמנים הרשמי (GTFS)'
+        : 'רכבת ישראל ורכבת קלה: לפי לוח הזמנים הרשמי (GTFS)');
     if ($foot && $foot.textContent !== foot) $foot.textContent = foot;
   }
 

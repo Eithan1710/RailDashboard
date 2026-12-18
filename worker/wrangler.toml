@@ -1,0 +1,10 @@
+name = "rail-proxy"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://eithan1710.github.io"
+CACHE_SECONDS = "15"
+STALE_SECONDS = "300"
+
+# Secret (not in this file):  npx wrangler secret put RAIL_API_KEY
