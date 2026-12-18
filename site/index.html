@@ -84,7 +84,8 @@ body{
 .dep.soon .cd{color:#fff}
 .tm{font-size:13px;font-weight:600;color:var(--text-2);line-height:1.15;white-space:nowrap}
 .lrt .tm{font-size:12px}
-.meta{font-size:10.5px;color:var(--text-3);line-height:1.15;white-space:nowrap;display:flex;gap:5px;align-items:center}
+.meta{font-size:10.5px;color:var(--text-3);line-height:1.15;white-space:nowrap;display:flex;gap:5px;align-items:center;max-width:100%;overflow:hidden}
+.meta span{overflow:hidden;text-overflow:ellipsis}
 .meta b{color:var(--text-2);font-weight:650}
 .ln{font-size:9.5px;font-weight:800;color:var(--lrt);line-height:1}
 .dl{direction:ltr;unicode-bidi:isolate;font-size:10.5px;font-weight:800;color:#1a1200;background:var(--warn);border-radius:4px;padding:0 3px;line-height:14px}
@@ -115,7 +116,7 @@ body{
     <div class="status" id="status" role="status" aria-live="polite"><span class="dot"></span><span>טוען…</span></div>
   </header>
   <main class="board" id="board"></main>
-  <div class="foot" id="foot">רכבת ישראל: זמן אמת כשזמין · רכבת קלה: לפי לוח זמנים (GTFS)</div>
+  <div class="foot" id="foot">טוען…</div>
 </div>
 <noscript><p style="padding:20px">נדרש JavaScript.</p></noscript>
 <script src="app.js" defer></script>

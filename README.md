@@ -5,9 +5,9 @@ Static files only (no build step, no dependencies): **~33 KB total**, hosted on 
 
 | # | Mode | From → To | Source |
 |---|------|-----------|--------|
-| 1 | Israel Railways | Bnei Brak (4100) → Rosh HaAyin North (8800) | rail-api.rail.co.il — live delays when published |
-| 2 | Israel Railways | Rosh HaAyin North (8800) → Petah Tikva Kiryat Arye (4170) | same |
-| 3 | Israel Railways | Petah Tikva Kiryat Arye (4170) → Rosh HaAyin North (8800) | same |
+| 1 | Israel Railways | Bnei Brak (4100 / GTFS 17040) → Rosh HaAyin North (8800 / 17094) | GTFS timetable; live API when reachable |
+| 2 | Israel Railways | Rosh HaAyin North (8800 / 17094) → Petah Tikva Kiryat Arye (4170 / 17042) | same |
+| 3 | Israel Railways | Petah Tikva Kiryat Arye (4170 / 17042) → Rosh HaAyin North (8800 / 17094) | same |
 | 4 | Red Line R2/R3 | Kiryat Arye (stop 36307) → Ben Gurion, Bnei Brak (stop 20717) | GTFS via Open Bus Stride — **scheduled** |
 | 5 | Red Line R2/R3 | Ben Gurion (20717) → Kiryat Arye (36307) | same — **scheduled** |
 
@@ -36,7 +36,14 @@ All paths are relative, so the repo sub-path works as is.
 - Cancellations: the public response has no reliable cancellation field. The app shows "בוטל" only when an
   explicit flag (`isCancelled`, or `cancelled` on the boarding stop) is present — it never guesses.
 - A Cloudflare WAF sits in front of it (a request without a User-Agent gets an HTML challenge; browsers always send one).
-- **Not verified: CORS for a `github.io` origin.** The calls from this sandbox were blocked, so the
+- **Confirmed on the deployed site (2026-12-18): the live API refuses cross-origin calls (CORS).**
+  The app therefore shows the official GTFS timetable for the train sections (via Open Bus Stride, same as
+  the light rail), re-probes the live API every 5 minutes, and switches to live data automatically if it ever
+  becomes reachable (or a relay is configured).
+  Rail GTFS: rides are matched by joining the origin and destination stop calls on `gtfs_ride_id` and requiring
+  origin `stop_sequence` < destination `stop_sequence` (trains on this line run e.g. Herzliya ↔ Be'er Sheva via
+  Rosh HaAyin, so route names don't reveal direction). The chip shows the terminus city.
+- (Previously:) **Not verified: CORS for a `github.io` origin.** The calls from this sandbox were blocked, so the
   browser-side behaviour could not be tested. If the API refuses cross-origin calls, the three rail sections
   show "אין גישה לשרת מהדפדפן (CORS / רשת)" — no invented data. A relay can then be plugged in without
   redeploying: open the app once with `?railProxy=https://your-relay/?url=` (saved on the device).

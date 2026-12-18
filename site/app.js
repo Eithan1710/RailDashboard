@@ -15,22 +15,27 @@
       proxy: '',
       timeoutMs: 15_000,
       staleMs: 45_000,
+      // The live API is blocked by CORS for browser origins other than rail.co.il. After such a refusal the app
+      // shows the official timetable and only re-probes the live API every few minutes (or uses ?railProxy=).
+      blockedRetryMs: 5 * 60_000,
     },
     stride: {
       base: 'https://open-bus-stride-api.hasadna.org.il',
       refetchMs: 120_000,      // scheduled (GTFS) data — no need to re-download every 10 s
-      aheadMin: 150,
-      timeoutMs: 12_000,
+      aheadMin: 240,
+      timeoutMs: 15_000,
       staleMs: 6 * 60_000,
+      retryMs: 20_000,         // after a failure (the community server is sometimes overloaded)
     },
     rateLimitBackoffMs: 60_000,
   };
 
   const KA = 'קרית אריה'; // GTFS spelling (normalised, see norm())
   const GROUPS = [
-    { id: 'g1', kind: 'rail', from: 4100, to: 8800, a: 'בני ברק', b: 'ראש העין צפון' },
-    { id: 'g2', kind: 'rail', from: 8800, to: 4170, a: 'ראש העין צפון', b: 'קריית אריה' },
-    { id: 'g3', kind: 'rail', from: 4170, to: 8800, a: 'קריית אריה', b: 'ראש העין צפון' },
+    // from/to: Israel Railways station IDs (live API). gFrom/gTo: the same stations' GTFS stop codes (timetable).
+    { id: 'g1', kind: 'rail', from: 4100, to: 8800, gFrom: 17040, gTo: 17094, a: 'בני ברק', b: 'ראש העין צפון' },
+    { id: 'g2', kind: 'rail', from: 8800, to: 4170, gFrom: 17094, gTo: 17042, a: 'ראש העין צפון', b: 'קריית אריה' },
+    { id: 'g3', kind: 'rail', from: 4170, to: 8800, gFrom: 17042, gTo: 17094, a: 'קריית אריה', b: 'ראש העין צפון' },
     // Red Line stops (GTFS stop codes): Kiryat Arye 36307 (R2/R3 terminus), Ben Gurion (Bnei Brak) 20717.
     // Direction is taken from the route's long name "ORIGIN<->DESTINATION-dir".
     { id: 'g4', kind: 'lrt', stop: 36307, a: 'קריית אריה', b: 'בן גוריון',
@@ -208,102 +213,162 @@
     return { items: [...seen.values()].sort((a, b) => a.t - b.t), live: true };
   }
 
-  // ───────────────────────── Light rail (GTFS via Open Bus Stride) ─────────────────────────
+  // ───────────────────────── Timetable (GTFS via Open Bus Stride) ─────────────────────────
   const norm = (s) => String(s || '').replace(/קריית/g, 'קרית').trim();
   function routeEnd(r, i) { return norm(String(r.gtfs_route__route_long_name || '').split('<->')[i]); }
-  async function fetchLrtGroup(g, now) {
+  // Terminus city: "באר שבע מרכז-באר שבע" → "באר שבע" (short enough for a chip).
+  const endStation = (r) => { const x = routeEnd(r, 1); const i = x.lastIndexOf('-'); return i >= 0 ? x.slice(i + 1) : x; };
+  const rowTime = (r) => Date.parse(r.departure_time || r.arrival_time);
+
+  /** All scheduled calls at one stop between now-3 min and now+aheadMin. */
+  async function strideStop(code, now) {
     const q = new URLSearchParams({
-      limit: '120', gtfs_stop__code: String(g.stop),
+      limit: '200', gtfs_stop__code: String(code),
       arrival_time_from: new Date(now - 3 * 60_000).toISOString(),
       arrival_time_to: new Date(now + CONFIG.stride.aheadMin * 60_000).toISOString(),
       order_by: 'arrival_time asc',
     });
     const rows = await getJSON(`${CONFIG.stride.base}/gtfs_ride_stops/list?${q}`, { method: 'GET' }, CONFIG.stride.timeoutMs);
     if (!Array.isArray(rows)) throw new FetchError('invalid');
+    return rows.filter((r) => r && +r.gtfs_stop__code === code);
+  }
+
+  function lrtItems(g, rows) {
     const out = [];
     for (const r of rows) {
-      if (!r || +r.gtfs_stop__code !== g.stop || !g.want(r)) continue;
-      const t = Date.parse(r.departure_time || r.arrival_time);
+      if (!g.want(r)) continue;
+      const t = rowTime(r);
       if (!isFinite(t)) continue;
       const short = String(r.gtfs_route__route_short_name || '').replace(/^R/i, '');
       out.push({ k: `${r.gtfs_ride_id}`, t, d: null, ln: short ? `R${short}` : '' });
     }
-    out.sort((a, b) => a.t - b.t);
-    return { items: out, live: false };
+    return out.sort((a, b) => a.t - b.t);
+  }
+
+  /** Rail timetable: rides that call at the origin (boarding allowed) and later at the destination (alighting allowed). */
+  function railSchedItems(g, fromRows, toRows) {
+    const dest = new Map();
+    for (const r of toRows) if (r.drop_off_type !== 1) dest.set(r.gtfs_ride_id, r);
+    const out = [];
+    for (const r of fromRows) {
+      const d = dest.get(r.gtfs_ride_id);
+      if (!d || r.pickup_type === 1 || !(+r.stop_sequence < +d.stop_sequence)) continue;
+      const t = rowTime(r);
+      if (!isFinite(t)) continue;
+      out.push({ k: `s${r.gtfs_ride_id}`, t, d: null, p: null, n: null, x: 0, c: false, to: endStation(r) });
+    }
+    return out.sort((a, b) => a.t - b.t);
   }
 
   // ───────────────────────── state & persistence ─────────────────────────
+  // Each group has up to two sources: `live` (rail API, rail only) and `sched` (GTFS timetable, always).
+  const newSrc = () => ({ items: [], at: 0, err: null });
   const S = {};
-  for (const g of GROUPS) S[g.id] = { items: [], fetchedAt: 0, failing: false, err: null, live: false, sig: '' };
-  const backoff = { rail: 0, stride: 0 };
-  let lrtNextFetch = 0;
-  let lastCycleOk = null; // null = no cycle yet; true/false = last cycle result
+  for (const g of GROUPS) S[g.id] = { live: newSrc(), sched: newSrc(), sig: '' };
+  let liveNextTry = 0, liveBackoffMs = 0;
+  let strideNextTry = 0;
+  let started = false;
   let lastOkAt = 0;
 
   function persist() {
     try {
       const now = Date.now(), groups = {};
-      for (const g of GROUPS) {
-        const s = S[g.id];
-        if (!s.fetchedAt) continue;
-        groups[g.id] = { fetchedAt: s.fetchedAt, live: s.live,
-          items: s.items.filter((it) => it.t + (it.d || 0) * 60_000 > now - 60_000).slice(0, 60) };
-      }
-      localStorage.setItem('dash:data:v1', JSON.stringify({ lastOkAt, groups }));
+      const keep = (src) => ({ at: src.at,
+        items: src.items.filter((it) => it.t + (it.d || 0) * 60_000 > now - 60_000).slice(0, 80) });
+      for (const g of GROUPS) groups[g.id] = { live: keep(S[g.id].live), sched: keep(S[g.id].sched) };
+      localStorage.setItem('dash:data:v2', JSON.stringify({ lastOkAt, groups }));
     } catch (_) { /* quota / private mode */ }
   }
   function restore() {
     try {
-      const saved = JSON.parse(localStorage.getItem('dash:data:v1') || 'null');
+      localStorage.removeItem('dash:data:v1');
+      const saved = JSON.parse(localStorage.getItem('dash:data:v2') || 'null');
       if (!saved || !saved.groups) return;
       lastOkAt = saved.lastOkAt || 0;
       for (const g of GROUPS) {
-        const v = saved.groups[g.id];
-        if (v && Array.isArray(v.items)) Object.assign(S[g.id], { items: v.items, fetchedAt: v.fetchedAt || 0, live: !!v.live });
+        const v = saved.groups[g.id] || {};
+        for (const k of ['live', 'sched']) {
+          if (v[k] && Array.isArray(v[k].items)) Object.assign(S[g.id][k], { items: v[k].items, at: v[k].at || 0 });
+        }
       }
     } catch (_) { /* ignore corrupt cache */ }
   }
 
   // ───────────────────────── fetching cycle ─────────────────────────
+  const asFetchError = (e) => (e instanceof FetchError ? e : new FetchError('invalid'));
   let busy = false;
-  async function runGroup(g, src, job) {
-    const s = S[g.id];
-    try {
-      const r = await job();
-      Object.assign(s, { items: r.items, live: r.live, fetchedAt: Date.now(), failing: false, err: null });
-      return true;
-    } catch (e) {
-      const err = e instanceof FetchError ? e : new FetchError('invalid');
-      if (err.kind === 'rate') backoff[src] = Date.now() + CONFIG.rateLimitBackoffMs;
-      Object.assign(s, { failing: true, err });
-      return false;
-    }
+
+  async function runLive(now) {
+    const rail = GROUPS.filter((g) => g.kind === 'rail');
+    const res = await Promise.all(rail.map(async (g) => {
+      try {
+        const r = await fetchRail(g, now);
+        Object.assign(S[g.id].live, { items: r.items, at: Date.now(), err: null });
+        return null;
+      } catch (e) { S[g.id].live.err = asFetchError(e); return S[g.id].live.err; }
+    }));
+    const errs = res.filter(Boolean);
+    if (!errs.length) { liveBackoffMs = 0; liveNextTry = 0; return; }
+    const kinds = new Set(errs.map((e) => e.kind));
+    liveBackoffMs = (kinds.has('blocked') || kinds.has('waf')) ? CONFIG.rail.blockedRetryMs
+      : kinds.has('rate') ? CONFIG.rateLimitBackoffMs : Math.min(Math.max(liveBackoffMs * 2, 20_000), 120_000);
+    liveNextTry = Date.now() + liveBackoffMs;
   }
+
+  async function runStride(now) {
+    const codes = new Set();
+    for (const g of GROUPS) {
+      if (g.kind === 'rail') { codes.add(g.gFrom); codes.add(g.gTo); } else codes.add(g.stop);
+    }
+    const rows = {}, errs = {};
+    await Promise.all([...codes].map(async (c) => {
+      try { rows[c] = await strideStop(c, now); } catch (e) { errs[c] = asFetchError(e); }
+    }));
+    let anyErr = null;
+    for (const g of GROUPS) {
+      const src = S[g.id].sched;
+      const need = g.kind === 'rail' ? [g.gFrom, g.gTo] : [g.stop];
+      const err = need.map((c) => errs[c]).find(Boolean);
+      if (err) { src.err = err; anyErr = err; continue; }
+      src.items = g.kind === 'rail' ? railSchedItems(g, rows[g.gFrom], rows[g.gTo]) : lrtItems(g, rows[g.stop]);
+      src.at = Date.now(); src.err = null;
+    }
+    strideNextTry = Date.now() + (anyErr
+      ? (anyErr.kind === 'rate' ? CONFIG.rateLimitBackoffMs : CONFIG.stride.retryMs)
+      : CONFIG.stride.refetchMs);
+  }
+
   async function cycle(force) {
     if (busy || (document.hidden && !force)) return;
     busy = true;
     const now = Date.now();
     const jobs = [];
-    if (now >= backoff.rail) {
-      for (const g of GROUPS) if (g.kind === 'rail') jobs.push(runGroup(g, 'rail', () => fetchRail(g, now)));
-    }
-    const lrtDue = force || now >= lrtNextFetch || GROUPS.some((g) => g.kind === 'lrt' && S[g.id].failing);
-    if (lrtDue && now >= backoff.stride) {
-      lrtNextFetch = now + CONFIG.stride.refetchMs;
-      for (const g of GROUPS) if (g.kind === 'lrt') jobs.push(runGroup(g, 'stride', () => fetchLrtGroup(g, now)));
-    }
+    if (now >= liveNextTry) jobs.push(runLive(now));
+    if ((force && now - strideNextTry > -CONFIG.stride.refetchMs + 30_000) || now >= strideNextTry) jobs.push(runStride(now));
     try {
       if (jobs.length) {
-        const res = await Promise.all(jobs);
-        const okCount = res.filter(Boolean).length;
-        lastCycleOk = okCount === res.length ? true : okCount ? 'partial' : false;
-        if (okCount) lastOkAt = Date.now();
+        await Promise.all(jobs);
+        started = true;
+        if (GROUPS.some((g) => S[g.id].live.at >= now || S[g.id].sched.at >= now)) lastOkAt = Date.now();
         persist();
       }
     } finally {
       busy = false;
       render();
     }
+  }
+
+  /** What a section shows: fresh live data when we have it, otherwise the timetable, otherwise whatever is saved. */
+  function view(g, now) {
+    const { live, sched } = S[g.id];
+    const liveFresh = live.at > 0 && !live.err && now - live.at < CONFIG.rail.staleMs;
+    if (liveFresh) return { items: live.items, at: live.at, live: true, stale: false, err: null };
+    if (sched.at > 0) {
+      const stale = !!sched.err || now - sched.at > CONFIG.stride.staleMs;
+      return { items: sched.items, at: sched.at, live: false, stale, err: sched.err };
+    }
+    if (live.at > 0) return { items: live.items, at: live.at, live: true, stale: true, err: live.err || sched.err };
+    return { items: [], at: 0, live: false, stale: false, err: sched.err || (sched.at ? null : null) };
   }
 
   // ───────────────────────── rendering ─────────────────────────
@@ -366,47 +431,48 @@
       if (it.p) meta.push(`<b>רציף ${it.p}</b>`);
       if (it.x > 0) meta.push('<span>החלפה</span>');
       else if (it.n) meta.push(`<span>${it.n}</span>`);
+      if (!meta.length && it.to) meta.push(`<span>אל ${it.to}</span>`);
       return `<div class="${cls}" data-t="${exp}">${cd}<div class="tm">${tm}${extra}</div><div class="meta">${meta.join('')}</div></div>`;
     }
     return `<div class="${cls}" data-t="${exp}">${cd}<div class="tm">${tm}</div><div class="ln">${it.ln}</div></div>`;
   }
 
   function renderGroup(g, now) {
-    const s = S[g.id], e = els[g.id];
+    const s = S[g.id], e = els[g.id], v = view(g, now);
     const horizon = now + CONFIG.windowMin * 60_000;
-    const vis = s.items.filter((it) => { const x = expectedAt(it); return x >= now - 20_000 && x <= horizon; });
-    const later = s.items.find((it) => !it.c && expectedAt(it) > horizon);
-    const staleMs = g.kind === 'rail' ? CONFIG.rail.staleMs : CONFIG.stride.staleMs;
-    const hasData = s.fetchedAt > 0;
-    const age = now - s.fetchedAt;
-    const stale = hasData && (s.failing || age > staleMs);
+    const vis = v.items.filter((it) => { const x = expectedAt(it); return x >= now - 20_000 && x <= horizon; });
+    const later = v.items.find((it) => !it.c && expectedAt(it) > horizon);
+    const hasData = v.at > 0;
+    const age = now - v.at;
+    const stale = hasData && v.stale;
+    // Error text only when there is nothing to show yet (otherwise the "saved" tag says enough).
+    const shownErr = !hasData ? (v.err || (started && g.kind === 'rail' ? S[g.id].live.err : null)) : null;
 
     // header tag
     let tagCls = 'tag', tagTxt;
-    if (!hasData) { tagCls += s.err ? ' err' : ''; tagTxt = s.err ? 'שגיאה' : 'טוען…'; }
+    if (!hasData) { tagCls += shownErr ? ' err' : ''; tagTxt = shownErr ? 'שגיאה' : 'טוען…'; }
     else if (stale) { tagCls += ' stale'; tagTxt = `שמור · לפני ${ageText(age)}`; }
-    else if (g.kind === 'rail' && vis.some((it) => typeof it.d === 'number')) { tagCls += ' live'; tagTxt = 'זמן אמת'; }
+    else if (v.live && vis.some((it) => typeof it.d === 'number')) { tagCls += ' live'; tagTxt = 'זמן אמת'; }
     else tagTxt = 'לפי לוח זמנים';
     if (e.tag.className !== tagCls) e.tag.className = tagCls;
     if (e.tt.textContent !== tagTxt) e.tt.textContent = tagTxt;
     e.sec.classList.toggle('isstale', stale);
 
     const cols = gridCols(e.deps);
-    const sig = [vis.map((it) => `${it.k}:${it.d}:${it.p}:${it.c ? 1 : 0}`).join(','), hasData, s.err && s.err.kind,
+    const sig = [vis.map((it) => `${it.k}:${it.d}:${it.p}:${it.c ? 1 : 0}`).join(','), hasData, shownErr && shownErr.kind,
       later && later.k, cols, Math.floor((now) / 60_000) * (vis.length ? 0 : 1)].join('|');
     if (sig === s.sig) return;
     s.sig = sig;
 
     let html = '', rows = 1;
     if (!hasData) {
-      html = s.err
-        ? `<div class="empty err">${errText(s.err)}<small>מנסה שוב אוטומטית</small></div>`
+      html = shownErr
+        ? `<div class="empty err">${errText(shownErr)}<small>מנסה שוב אוטומטית</small></div>`
         : '<div class="empty"><small>טוען נתונים…</small></div>';
     } else if (!vis.length) {
       const nxt = later ? `הבאה: ${fmtHM(expectedAt(later))}` :
-        (g.kind === 'rail' ? 'אין רכבות נוספות היום' : 'אין נסיעות מתוכננות בשעתיים הקרובות');
+        (g.kind === 'rail' && v.live ? 'אין רכבות נוספות היום' : 'אין נסיעות מתוכננות ב-4 השעות הקרובות');
       html = `<div class="empty">אין יציאות בשעה הקרובה<small>${nxt}</small></div>`;
-      if (s.err) html = `<div class="empty">אין יציאות בשעה הקרובה<small>${errText(s.err)}</small></div>`;
     } else {
       // Fit everything in: one row normally; more rows (denser) when needed. Never silently drop.
       let list = vis;
@@ -427,18 +493,24 @@
     }));
   }
 
+  const $foot = document.getElementById('foot');
   function renderStatus(now) {
     let cls = 'dot', txt;
+    const views = GROUPS.map((g) => view(g, now));
+    const bad = views.filter((v) => !v.at || v.stale).length;
     if (!navigator.onLine) { cls += ' bad'; txt = lastOkAt ? `לא מקוון · ${fmtHMS(lastOkAt)}` : 'לא מקוון'; }
-    else if (lastCycleOk === null) { txt = 'מתחבר…'; }
-    else {
-      const failing = GROUPS.filter((g) => S[g.id].failing).length;
-      if (!failing) { cls += ' ok'; txt = `עודכן ${fmtHMS(lastOkAt)}`; }
-      else if (failing < GROUPS.length) { cls += ' warn'; txt = `חלקי · ${fmtHMS(lastOkAt)}`; }
-      else { cls += ' bad'; txt = lastOkAt ? `שגיאה · ${fmtHMS(lastOkAt)}` : 'שגיאת חיבור'; }
-    }
+    else if (!started && !lastOkAt) { txt = 'מתחבר…'; }
+    else if (!bad) { cls += ' ok'; txt = `עודכן ${fmtHMS(lastOkAt)}`; }
+    else if (bad < GROUPS.length) { cls += ' warn'; txt = `חלקי · ${fmtHMS(lastOkAt)}`; }
+    else { cls += ' bad'; txt = lastOkAt ? `שגיאה · ${fmtHMS(lastOkAt)}` : 'שגיאת חיבור'; }
     const html = `<span class="${cls}"></span><span>${txt}</span>`;
     if ($status.innerHTML !== html) $status.innerHTML = html;
+
+    const railLive = GROUPS.some((g, i) => g.kind === 'rail' && views[i].live && !views[i].stale);
+    const foot = railLive
+      ? 'רכבת ישראל: זמן אמת · רכבת קלה: לפי לוח זמנים (GTFS)'
+      : 'זמן אמת של רכבת ישראל לא זמין מהדפדפן · מוצג לוח הזמנים הרשמי (GTFS)';
+    if ($foot && $foot.textContent !== foot) $foot.textContent = foot;
   }
 
   function render() {
